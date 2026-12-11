@@ -1,0 +1,167 @@
+name: Build
+
+# Builds whisper.cpp for Windows x64 with its Vulkan backend, so Whisper can turn speech into text on NVIDIA, AMD and
+# Intel graphics cards, and on the processor when there's no usable graphics card. The settings are those of
+# whisper.cpp's own Windows release (.github/workflows/release.yml in whisper.cpp), plus Vulkan.
+#
+# It runs only when started by hand (Actions > Build > Run workflow). Each run publishes a new release, and existing
+# releases are never changed, so a download link and its checksum stay valid.
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_version:
+        description: "whisper.cpp version (a release tag) to build"
+        required: true
+        default: "v1.9.5"
+      whisper_commit:
+        description: "The commit that tag must point to (leave empty to skip this check)"
+        required: false
+        default: "d1be6fde11ac6e0407606b4e42fe72d34add8037"
+
+permissions:
+  contents: write # to publish the release
+
+env:
+  VULKAN_VERSION: "1.4.357.0" # the Vulkan SDK llama.cpp's Windows release uses
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    steps:
+      - name: Get the whisper.cpp source
+        shell: pwsh
+        env:
+          WHISPER_VERSION: ${{ inputs.whisper_version }}
+          WHISPER_COMMIT: ${{ inputs.whisper_commit }}
+        run: |
+          git clone --depth 1 --branch "$env:WHISPER_VERSION" https://github.com/ggml-org/whisper.cpp whisper.cpp
+          if ($LASTEXITCODE) { exit 1 }
+          $commit = git -C whisper.cpp rev-parse HEAD
+          Write-Host "whisper.cpp $env:WHISPER_VERSION is commit $commit"
+          if ($env:WHISPER_COMMIT -and $commit -ne $env:WHISPER_COMMIT) {
+            Write-Error "Expected commit $env:WHISPER_COMMIT, but the tag points to $commit."
+            exit 1
+          }
+          "WHISPER_COMMIT_BUILT=$commit" >> $env:GITHUB_ENV
+
+      - name: Install the Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\vulkansdk.exe"
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          if ($LASTEXITCODE) { exit 1 }
+          Write-Host "Installer SHA-256: $((Get-FileHash $installer -Algorithm SHA256).Hash.ToLower())"
+          $p = Start-Process -FilePath $installer -ArgumentList '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru
+          if ($p.ExitCode) { Write-Error "The Vulkan SDK installer exited with $($p.ExitCode)."; exit 1 }
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) { Write-Error "glslc.exe is missing from $sdk\Bin."; exit 1 }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake -S whisper.cpp -B build -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_VULKAN=ON `
+            -DWHISPER_SDL2=OFF `
+            -DWHISPER_BUILD_TESTS=OFF `
+            -DWHISPER_BUILD_IS_DEV=OFF
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Collect the files
+        shell: pwsh
+        env:
+          WHISPER_VERSION: ${{ inputs.whisper_version }}
+        run: |
+          $bin = 'build\bin\Release'
+          $out = 'package'
+          New-Item -ItemType Directory $out | Out-Null
+          # whisper-cli, and the backends ggml loads while running (Vulkan and the processor variants), which no file imports.
+          Copy-Item "$bin\whisper-cli.exe", "$bin\ggml-*.dll" $out
+          if (-not (Test-Path "$out\ggml-vulkan.dll")) { Write-Error 'ggml-vulkan.dll was not built.'; exit 1 }
+          if (-not (Get-ChildItem "$out\ggml-cpu-*.dll")) { Write-Error 'No processor backend was built.'; exit 1 }
+
+          # The Visual C++ runtime and its OpenMP part, next to the programs ("app-local", which Microsoft allows), so users
+          # needn't install the Visual C++ Redistributable, which takes administrator rights.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory | Where-Object Name -match '^\d+\.\d+\.\d+$' |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          $crt = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          $omp = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter 'Microsoft.VC*.OpenMP' | Select-Object -First 1
+          if (-not $crt -or -not $omp) { Write-Error "The Visual C++ runtime wasn't found in $($redist.FullName)."; exit 1 }
+          Copy-Item "$($crt.FullName)\*.dll", "$($omp.FullName)\*.dll" $out
+
+          # Add every DLL the files need that Windows or the graphics driver doesn't provide; fail if one is missing.
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -like '*\bin\Hostx64\x64\*' | Select-Object -First 1
+          $runtime = '^(msvcp|vcruntime|vcomp|concrt|vccorlib)\d' # the Visual C++ runtime is in System32 here, but not on every PC
+          $driver = @('vulkan-1.dll') # comes with graphics drivers; without it, ggml-vulkan.dll doesn't load and the processor is used
+          do {
+            $added = $false
+            foreach ($file in Get-ChildItem "$out\*" -Include *.exe, *.dll) {
+              $deps = foreach ($line in (& $dumpbin.FullName /nologo /dependents $file.FullName)) { if ($line -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } }
+              foreach ($dep in $deps) {
+                if (Test-Path (Join-Path $out $dep)) { continue }
+                if (Test-Path (Join-Path $bin $dep)) {
+                  Copy-Item (Join-Path $bin $dep) $out
+                  Write-Host "Added $dep (needed by $($file.Name))"
+                  $added = $true
+                  continue
+                }
+                $inWindows = ($dep -notmatch $runtime) -and ((Test-Path (Join-Path "$env:SystemRoot\System32" $dep)) -or ($dep -match '^(api|ext)-ms-win-'))
+                if ($inWindows -or ($driver -contains $dep.ToLower())) { continue }
+                Write-Error "$($file.Name) needs $dep, which is neither in the zip nor part of Windows."
+                exit 1
+              }
+            }
+          } while ($added)
+
+          Copy-Item whisper.cpp\LICENSE "$out\LICENSE-whisper.cpp.txt"
+          $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          @(
+            "whisper.cpp $env:WHISPER_VERSION (commit $env:WHISPER_COMMIT_BUILT) with the Vulkan backend, for Windows x64."
+            "Vulkan SDK $env:VULKAN_VERSION. Visual C++ runtime $($redist.Name), included."
+            "Built by $run"
+          ) | Out-File -Encoding utf8 "$out\BUILD-INFO.txt"
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - name: Test it on the processor
+        shell: cmd
+        run: |
+          curl.exe -fsSL -o "%RUNNER_TEMP%\ggml-tiny.en.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin || exit /b 1
+          package\whisper-cli.exe -m "%RUNNER_TEMP%\ggml-tiny.en.bin" -f whisper.cpp\samples\jfk.wav -nt > "%RUNNER_TEMP%\jfk.txt" || exit /b 1
+          type "%RUNNER_TEMP%\jfk.txt"
+          findstr /i /c:"ask not what your country can do for you" "%RUNNER_TEMP%\jfk.txt"
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHISPER_VERSION: ${{ inputs.whisper_version }}
+        run: |
+          $zip = "whisper-$env:WHISPER_VERSION-vulkan-win-x64.zip"
+          Compress-Archive -Path package\* -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii SHA256SUMS.txt
+          $tag = "$env:WHISPER_VERSION-vulkan.$env:GITHUB_RUN_NUMBER"
+          $notes = @(
+            "whisper.cpp $env:WHISPER_VERSION (commit $env:WHISPER_COMMIT_BUILT), built with its Vulkan backend for Windows x64."
+            ""
+            "Built by $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID with the Vulkan SDK $env:VULKAN_VERSION."
+            ""
+            "SHA-256 of the zip: ``$hash``"
+            ""
+            "Files:"
+          ) + (Get-ChildItem package | ForEach-Object { "- $($_.Name)" })
+          gh release create $tag $zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+            --title "whisper.cpp $env:WHISPER_VERSION with Vulkan (build $env:GITHUB_RUN_NUMBER)" --notes ($notes -join "`n")
+          if ($LASTEXITCODE) { exit 1 }
